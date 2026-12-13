@@ -14,7 +14,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   sound: true,
   vibration: true,
   dashboardEnabled: false,
-  csvUrl: '',             // veröffentlichte Google-Sheet-CSV, nur hier gespeichert
+  csvUrl: '',             // Google-Sheet-URL (Quelle der Quote), nur im Browser gespeichert, nie exportiert
 });
 
 const empty = () => ({ schema: SCHEMA, settings: { ...DEFAULT_SETTINGS }, sessions: [], suggestion: null });
@@ -129,9 +129,10 @@ export function createStore(storage = globalThis.localStorage) {
 
     setSuggestion(sug) { data.suggestion = sug; return commit(); },
 
-    /** Komplettes Backup als JSON-Text. */
+    /** Komplettes Backup als JSON-Text (ohne Sheet-URL: die bleibt im Browser). */
     exportJSON() {
-      return JSON.stringify({ app: 'trainings-app', exportedAt: new Date().toISOString(), ...data }, null, 2);
+      const { csvUrl, ...settings } = data.settings;
+      return JSON.stringify({ app: 'trainings-app', exportedAt: new Date().toISOString(), ...data, settings }, null, 2);
     },
 
     /**
@@ -150,7 +151,10 @@ export function createStore(storage = globalThis.localStorage) {
         if (!s || ids.has(s.id)) { skipped++; continue; }
         data.sessions.push(s); ids.add(s.id); added++;
       }
-      if (parsed.settings) data.settings = sanitizeSettings({ ...data.settings, ...parsed.settings });
+      if (parsed.settings) {
+        const { csvUrl, ...rest } = parsed.settings; // Sheet-URL nie aus Dateien übernehmen
+        data.settings = sanitizeSettings({ ...data.settings, ...rest });
+      }
       if (!commit()) throw new Error('Speichern fehlgeschlagen (Speicher voll?).');
       return { added, skipped };
     },

@@ -4,12 +4,12 @@ import { HeartRateMonitor } from './ble.js';
 import { WorkoutSession, PHASES } from './session.js';
 import { evaluate } from './adaptive.js';
 import { ScreenAwake, cue, unlockAudio } from './feedback.js';
-import { loadSheet, clearSheetCache } from './dashboard.js';
+import { loadSheet, clearSheetCache, readSheetCache, parseCSV, analyzeSheet, checkSheetUrl } from './dashboard.js';
 import { attachChartTooltips } from './charts.js';
 import { localDay, toDate } from './util.js';
 import * as ui from './ui.js';
 
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const TABS = ['44', 'kieser', 'log', 'dash', 'settings'];
 
 // ── Infrastruktur ──
@@ -35,7 +35,7 @@ const state = {
   lastSaved: false,
   resumeSnap: null,
   bleError: null,
-  sheet: { status: 'idle' },
+  sheet: { status: 'off' },   // Google Sheet: off | loading | ok | error (+ analysis, fetchedAt, cached, error)
   installPrompt: null,
   updateReady: false,
   persisted: false,
@@ -259,7 +259,7 @@ const actions = {
   clearAll() {
     store.clearAll();
     clearSheetCache();
-    state.arm = null; state.lastRecord = null; state.sheet = { status: 'idle' };
+    state.arm = null; state.lastRecord = null; state.sheet = { status: 'off' };
     applyTheme();
     toast('Alle Daten gelöscht');
     render();
@@ -293,10 +293,17 @@ const changes = {
   toggle: el => { store.updateSettings({ [el.dataset.key]: el.checked }); render(); },
   csvUrl: el => {
     const v = el.value.trim();
-    if (v && !/^https:\/\//i.test(v)) { toast('Die URL muss mit https:// beginnen'); return; }
+    if (v) {
+      const chk = checkSheetUrl(v);
+      if (!chk.ok) { state.sheetUrlError = chk.error; render(); return; }
+    }
+    state.sheetUrlError = null;
+    if (v === store.settings.csvUrl) { render(); return; }
     store.updateSettings({ csvUrl: v });
-    state.sheet = { status: 'idle' };
-    toast(v ? 'URL gespeichert' : 'URL entfernt');
+    clearSheetCache();
+    state.sheet = { status: 'off' };
+    toast(v ? 'URL gespeichert – lade Sheet …' : 'URL entfernt – keine Quote mehr');
+    refreshSheet();
   },
   async import(el) {
     const file = el.files?.[0];
@@ -321,18 +328,25 @@ async function startSession(withoutStrap) {
   render();
 }
 
+/** Geladene CSV auswerten und als Sheet-Zustand übernehmen. */
+function applySheet(r) {
+  state.sheet = { status: 'ok', ...r, analysis: analyzeSheet(parseCSV(r.text)) };
+}
+
+/** Google Sheet (Quelle der Quote) neu laden; bei Fehlern bleibt der letzte Stand aus dem Cache. */
 async function refreshSheet() {
   const url = store.settings.csvUrl;
-  if (!url) return;
-  state.sheet = { status: 'loading' };
+  if (!url) { state.sheet = { status: 'off' }; render(); return; }
+  if (state.sheet.loading) return;
+  state.sheet = { ...state.sheet, loading: true, status: state.sheet.status === 'off' ? 'loading' : state.sheet.status };
   render();
   try {
-    const r = await loadSheet(url);
-    state.sheet = { status: 'ok', ...r };
+    applySheet(await loadSheet(url));
   } catch (err) {
     state.sheet = { status: 'error', error: err.message || String(err) };
   }
-  if (state.tab === 'dash') render();
+  state.sheetLoadedAt = Date.now();
+  render();
 }
 
 function setTab(t) {
@@ -340,7 +354,6 @@ function setTab(t) {
   state.tab = t;
   state.arm = state.arm === 'stop' ? 'stop' : null;
   try { history.replaceState(null, '', `#${t}`); } catch { /* egal */ }
-  if (t === 'dash' && state.sheet.status === 'idle') refreshSheet();
   render();
   window.scrollTo(0, 0);
 }
@@ -412,6 +425,15 @@ if ('serviceWorker' in navigator) {
   else if (snap) store.clearActive();
   attachChartTooltips(document.getElementById('app'));
   requestPersist().then(() => { if (state.tab === 'settings') render(); });
+  // Sheet: sofort den letzten Stand aus dem Cache zeigen, dann im Hintergrund aktualisieren
+  const cached = store.settings.csvUrl && readSheetCache(store.settings.csvUrl);
+  if (cached) applySheet(cached);
   render();
-  if (state.tab === 'dash') refreshSheet();
+  refreshSheet();
 })();
+
+// Beim Zurückkehren in die App das Sheet aktualisieren (höchstens alle 2 Minuten, nie im Training)
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || session.state === 'running') return;
+  if (Date.now() - (state.sheetLoadedAt || 0) > 120e3) refreshSheet();
+});

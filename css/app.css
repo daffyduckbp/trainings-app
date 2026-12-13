@@ -373,3 +373,5 @@ body {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }
+.sheet-table tr.is-current td { font-weight: 700; }
+.sheet-table td + td, .sheet-table th + th { text-align: right; }

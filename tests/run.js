@@ -5,15 +5,14 @@ import { analyzeInterval, evaluate, recoveryHr, sessionMostlyAbove, zoneBounds }
 import { PHASES, TOTAL, LAST_WORK_END, phaseAt, WorkoutSession, downsample } from '../js/session.js';
 import { isoWeek, weekStart, planWeeks, quota, restViolations, wouldViolateRest, PLAN } from '../js/plan.js';
 import { createStore, memoryStorage, sanitizeSettings } from '../js/store.js';
-import { parseCSV, analyzeSheet, cellCount } from '../js/dashboard.js';
+import { parseCSV, analyzeSheet, parseNumber, parseQuota, parseDateDE, checkSheetUrl, loadSheet, readSheetCache } from '../js/dashboard.js';
 import { localDay, dayDiff, esc, fmtTime } from '../js/util.js';
 
+// Tests werden gesammelt und am Ende nacheinander ausgeführt (auch asynchrone).
 let passed = 0, failed = 0;
-function test(name, fn) {
-  try { fn(); passed++; console.log(`  ✓ ${name}`); }
-  catch (err) { failed++; console.log(`  ✗ ${name}\n    ${err.message.split('\n').join('\n    ')}`); }
-}
-const group = name => console.log(`\n${name}`);
+const queue = [];
+const test = (name, fn) => queue.push({ name, fn });
+const group = name => queue.push({ group: name });
 const dv = bytes => new DataView(Uint8Array.from(bytes).buffer);
 
 // ───────────────────────── HF-Parsing ─────────────────────────
@@ -300,6 +299,8 @@ test('Export → Import in leeren Speicher, zweiter Import ohne Duplikate', () =
   assert.deepEqual(b.importJSON(json), { added: 2, skipped: 0 });
   assert.deepEqual(b.importJSON(json), { added: 0, skipped: 2 });
   assert.equal(b.settings.hrMax, 181);
+  assert.equal(b.settings.csvUrl, '');           // Sheet-URL bleibt im Browser
+  assert.ok(!json.includes('example.org'));
   assert.equal(b.sessions()[0].note, '<b>schwer</b>'); // roh gespeichert, beim Anzeigen maskiert
 });
 test('Import verwirft Müll und meldet kaputte Dateien', () => {
@@ -330,21 +331,115 @@ test('CSV mit Anführungszeichen, Kommas und CRLF', () => {
   assert.equal(rows.length, 3);
   assert.equal(rows[1][3], 'gut, aber "müde"');
 });
-test('Sheet-Auswertung mit Häkchen-Spalten und Deckelung bei 2', () => {
-  const rows = parseCSV('Woche,4x4 #1,4x4 #2,Kieser\nKW48,x,x,3\nKW49,x,,1\n,,,\n');
-  const r = analyzeSheet(rows);
-  assert.equal(r.found, true);
-  assert.equal(r.weeks.length, 2);
-  assert.deepEqual([r['44'].done, r['44'].due], [3, 4]);
-  assert.deepEqual([r.kieser.done, r.kieser.due], [3, 4]); // 3 → 2 gedeckelt
+// Aufbau wie das echte Sheet (gviz-CSV), Werte frei erfunden
+const SHEET = [
+  '"KW","Woche ab","4×4 #1","4×4 #2","Kieser #1","Kieser #2","4×4 erledigt","4×4 Soll","4×4 Quote kum.","Kieser erledigt","Kieser Soll","Kieser Quote kum."',
+  '"48","23.11.2026","","","","","0","0","#DIV/0!","0","0",""',
+  '"49","30.11.2026","Di. 01.12.","Fr. 04.12.","Mi. 02.12.","","2","2","1","1","2","0,5"',
+  '"50","07.12.2026","","","So. 13.12.","","0","2","0,5","1","2","50%"',
+  '"53","28.12.2026","","","","","0","2","0,25","0","2","0,2"',
+  '"1","04.01.2027","x","","","","1","2","0,4","0","2","20 %"',
+].join('\n');
+
+test('Zahlen: deutsches Format, Fehlerwerte', () => {
+  assert.equal(parseNumber('0,25'), 0.25);
+  assert.equal(parseNumber('1.234,5'), 1234.5);
+  assert.equal(parseNumber('0.5'), 0.5);
+  assert.equal(parseNumber(' 2 '), 2);
+  assert.equal(parseNumber('#DIV/0!'), null);
+  assert.equal(parseNumber(''), null);
+  assert.equal(parseNumber('abc'), null);
 });
-test('Sheet ohne passende Spalten', () => {
+test('Quote: Anteil, Prozent mit und ohne Leerzeichen', () => {
+  assert.equal(parseQuota('0,5'), 0.5);
+  assert.equal(parseQuota('50%'), 0.5);
+  assert.equal(parseQuota('12,5 %'), 0.125);
+  assert.equal(parseQuota('80'), 0.8);       // ohne % und > 1,5 → Prozent
+  assert.equal(parseQuota('1'), 1);           // 100 % als Anteil
+  assert.equal(parseQuota('#DIV/0!'), null);
+});
+test('Datum: deutsch und ISO', () => {
+  assert.equal(parseDateDE('07.12.2026'), '2026-12-07');
+  assert.equal(parseDateDE('7.12.26'), '2026-12-07');
+  assert.equal(parseDateDE('2026-12-07'), '2026-12-07');
+  assert.equal(parseDateDE('31.02.2026'), null);
+  assert.equal(parseDateDE('So. 13.12.'), null);
+});
+test('Sheet: Zeile der laufenden ISO-Woche (Montag) wird gewählt', () => {
+  const a = analyzeSheet(parseCSV(SHEET), new Date(2026, 11, 13, 20)); // Sonntag KW 50
+  assert.equal(a.found, true);
+  assert.equal(a.weeks.length, 5);
+  assert.equal(a.current.kw, 50);
+  assert.equal(a.current.start, '2026-12-07');
+  assert.equal(a.current['44'].quota, 0.5);
+  assert.equal(a.current.kieser.quota, 0.5);   // „50%“
+  assert.deepEqual(a.current.kieser.slots, ['So']);
+  assert.equal(a.current.kieser.done, 1);
+  assert.equal(a.current['44'].done, 0);
+});
+test('Sheet: Montag gehört schon zur neuen Woche, Jahreswechsel', () => {
+  const a = analyzeSheet(parseCSV(SHEET), new Date(2026, 11, 7, 0, 30));
+  assert.equal(a.current.kw, 50);
+  const b = analyzeSheet(parseCSV(SHEET), new Date(2027, 0, 6));
+  assert.equal(b.current.kw, 1);
+  assert.equal(b.current.kieser.quota, 0.2);   // „20 %“
+  assert.deepEqual(b.current['44'].slots, ['✓']);
+  const c = analyzeSheet(parseCSV(SHEET), new Date(2026, 11, 30));
+  assert.equal(c.current.kw, 53);
+});
+test('Sheet: Fehlerwert ergibt keine Quote, fehlende Woche → current null', () => {
+  const a = analyzeSheet(parseCSV(SHEET), new Date(2026, 10, 25));
+  assert.equal(a.current.kw, 48);
+  assert.equal(a.current['44'].quota, null);
+  assert.equal(a.current.kieser.quota, null);
+  assert.equal(analyzeSheet(parseCSV(SHEET), new Date(2026, 11, 16)).current, null); // KW 51 fehlt
+});
+test('Sheet: Auswertungs-Spalten sind keine Slots', () => {
+  const a = analyzeSheet(parseCSV(SHEET), new Date(2026, 11, 2));
+  assert.deepEqual(a.current['44'].slots, ['Di', 'Fr']);
+  assert.equal(a.current['44'].done, 2);
+  assert.equal(a.current['44'].soll, 2);
+});
+test('Sheet ohne Quote-Spalten oder ohne Woche', () => {
+  assert.equal(analyzeSheet(parseCSV('KW,4x4,Kieser\n50,1,1')).found, false);
+  assert.equal(analyzeSheet(parseCSV('X,4×4 Quote kum.\n1,0,5')).found, false);
   assert.equal(analyzeSheet(parseCSV('a,b\n1,2')).found, false);
 });
-test('cellCount', () => {
-  assert.equal(cellCount('✓'), 1);
-  assert.equal(cellCount('1,0'), 1);
-  assert.equal(cellCount('nein'), 0);
+test('Sheet-URL: gviz und veröffentlicht erlaubt, Rest mit Hinweis abgelehnt', () => {
+  assert.equal(checkSheetUrl('https://docs.google.com/spreadsheets/d/AbC_12-x/gviz/tq?tqx=out:csv&sheet=Tabellenblatt1').ok, true);
+  assert.equal(checkSheetUrl('https://docs.google.com/spreadsheets/d/e/2PACX-1vAbC/pub?gid=0&single=true&output=csv').ok, true);
+  assert.match(checkSheetUrl('https://docs.google.com/spreadsheets/d/AbC/edit#gid=0').error, /gviz\/tq\?tqx=out:csv/);
+  assert.equal(checkSheetUrl('https://docs.google.com/spreadsheets/d/e/2PACX/pubhtml').ok, false);
+  assert.equal(checkSheetUrl('https://docs.google.com/spreadsheets/d/e/2PACX/pub?output=html').ok, false);
+  assert.equal(checkSheetUrl('https://docs.google.com/spreadsheets/d/AbC/gviz/tq?tqx=out:json').ok, false);
+  assert.equal(checkSheetUrl('http://docs.google.com/spreadsheets/d/AbC/gviz/tq?tqx=out:csv').ok, false);
+  assert.equal(checkSheetUrl('https://evil.example/spreadsheets/d/AbC/gviz/tq?tqx=out:csv').ok, false);
+  assert.equal(checkSheetUrl('kein link').ok, false);
+});
+const GVIZ = 'https://docs.google.com/spreadsheets/d/AbC/gviz/tq?tqx=out:csv&sheet=T';
+const okFetch = text => async () => ({ ok: true, status: 200, text: async () => text });
+test('Sheet laden: Erfolg wird zwischengespeichert', async () => {
+  const st = memoryStorage();
+  const r = await loadSheet(GVIZ, okFetch(SHEET), st);
+  assert.equal(r.cached, false);
+  assert.equal(readSheetCache(GVIZ, st).text, SHEET);
+  assert.equal(readSheetCache('https://anders', st), null);
+});
+test('Sheet laden: Netzwerk/CORS-Fehler → letzter Stand mit Zeitstempel', async () => {
+  const st = memoryStorage();
+  await loadSheet(GVIZ, okFetch(SHEET), st);
+  const r = await loadSheet(GVIZ, async () => { throw new TypeError('Failed to fetch'); }, st);
+  assert.equal(r.cached, true);
+  assert.match(r.error, /nicht erreichbar|Internet/);
+  assert.ok(r.fetchedAt);
+  assert.equal(r.text, SHEET);
+});
+test('Sheet laden: ohne Cache verständlicher Fehler; Anmeldeseite und 403 erkannt', async () => {
+  const st = memoryStorage();
+  await assert.rejects(loadSheet(GVIZ, async () => { throw new TypeError('x'); }, st), /nicht erreichbar|Internet/);
+  await assert.rejects(loadSheet(GVIZ, okFetch('<!DOCTYPE html><html>login'), st), /Anmeldeseite/);
+  await assert.rejects(loadSheet(GVIZ, async () => ({ ok: false, status: 403, text: async () => '' }), st), /Kein Zugriff/);
+  await assert.rejects(loadSheet('https://example.org/x.csv', okFetch(SHEET), st), /docs\.google\.com/);
 });
 test('esc maskiert HTML', () => {
   assert.equal(esc('<img src=x onerror="a">'), '&lt;img src=x onerror=&quot;a&quot;&gt;');
@@ -354,5 +449,10 @@ test('fmtTime', () => {
   assert.equal(fmtTime(59), '00:59');
 });
 
+for (const item of queue) {
+  if (item.group) { console.log(`\n${item.group}`); continue; }
+  try { await item.fn(); passed++; console.log(`  ✓ ${item.name}`); }
+  catch (err) { failed++; console.log(`  ✗ ${item.name}\n    ${err.message.split('\n').join('\n    ')}`); }
+}
 console.log(`\n${passed} bestanden, ${failed} fehlgeschlagen`);
 process.exit(failed ? 1 : 0);
