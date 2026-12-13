@@ -1,12 +1,11 @@
 // Darstellung: erzeugt das HTML der Bereiche und aktualisiert Live-Werte.
 // Keine Inline-Handler: Buttons tragen data-action, app.js verteilt die Klicks.
 import { esc, fmtTime, fmtDayShort, localDay, addDays, toDate, WEEKDAYS } from './util.js';
-import { PLAN, TYPE_LABEL, quota, weekStart, isoWeek, weekCounts, restViolations, wouldViolateRest, planWeeks, countsForQuota } from './plan.js';
+import { PLAN, TYPE_LABEL, weekStart, isoWeek, weekCounts, restViolations, wouldViolateRest, countsForQuota } from './plan.js';
 import { PHASES, TOTAL, phaseAt } from './session.js';
 import { zoneBounds, REASON_TEXT } from './adaptive.js';
 import { lineChart, barChart } from './charts.js';
 import { bleSupported } from './ble.js';
-import { analyzeSheet, parseCSV } from './dashboard.js';
 
 const $ = id => document.getElementById(id);
 const pct = x => (x == null ? '–' : `${Math.round(x * 100)} %`);
@@ -18,33 +17,86 @@ function weekRange(ws) {
   return `${a.getDate()}.${a.getMonth() + 1}. – ${b.getDate()}.${b.getMonth() + 1}.`;
 }
 
+const fmtStand = iso => new Date(iso).toLocaleString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+
+/**
+ * Quote aus dem Google Sheet (einzige Quelle der Quote).
+ * null, wenn keine URL gesetzt ist; sonst { status, current, weeks, fetchedAt, error, reason }.
+ */
+function sheetQuota({ store, state }) {
+  if (!store.settings.csvUrl) return null;
+  const sh = state.sheet;
+  const a = sh.analysis;
+  return {
+    status: sh.status,
+    loading: !!sh.loading,
+    error: sh.error || null,
+    fetchedAt: sh.fetchedAt || null,
+    found: !!a?.found,
+    reason: a && !a.found ? a.reason : null,
+    weeks: a?.found ? a.weeks : [],
+    current: a?.found ? a.current : null,
+    hasQuota: a?.hasQuota || {},
+  };
+}
+
+/** Hinweise zum Sheet-Zustand (Fehler, Cache-Stand, unbekanntes Format). */
+function sheetBanners(sq) {
+  if (!sq) return [];
+  const out = [];
+  if (sq.status === 'error') {
+    out.push(`<div class="banner banner-warn">Quote nicht verfügbar: ${esc(sq.error)}</div>`);
+  } else if (sq.status === 'ok' && sq.error) {
+    out.push(`<div class="banner banner-warn">Sheet nicht aktualisiert: ${esc(sq.error)} Zeige Stand: ${fmtStand(sq.fetchedAt)}</div>`);
+  }
+  if (sq.reason) out.push(`<div class="banner banner-warn">Sheet: ${esc(sq.reason)}</div>`);
+  else if (sq.found && !sq.current) out.push('<div class="banner banner-info">Die laufende Kalenderwoche steht nicht im Sheet – keine Quote.</div>');
+  return out;
+}
+
 // ───────────────────────── Kopfbereich ─────────────────────────
 
 export function renderHeader({ store, state }) {
   const sessions = store.sessions();
   const today = new Date();
   const ws = weekStart(today);
-  const counts = weekCounts(sessions).get(ws) || { '44': 0, kieser: 0 };
-  const q = quota(sessions, today);
+  const appCounts = weekCounts(sessions).get(ws) || { '44': 0, kieser: 0 };
+  const sq = sheetQuota({ store, state });
+  const cur = sq?.current || null;
   const { week } = isoWeek(today);
 
+  // Erledigt diese Woche: mit Sheet aus dem Sheet, sonst aus den App-Einträgen
+  const counts = cur
+    ? { '44': cur['44'].done ?? 0, kieser: cur.kieser.done ?? 0 }
+    : appCounts;
   // Punkte zeigen den Wochentag der erledigten Einheit
-  const daysOf = type => sessions.filter(s => s.type === type && countsForQuota(s) && weekStart(s.date) === ws)
-    .map(s => WEEKDAYS[toDate(s.date).getDay()]).reverse();
+  const daysOf = type => {
+    if (cur) {
+      const d = [...cur[type].slots];
+      while (d.length < (cur[type].done ?? 0)) d.push('✓');
+      return d;
+    }
+    return sessions.filter(s => s.type === type && countsForQuota(s) && weekStart(s.date) === ws)
+      .map(s => WEEKDAYS[toDate(s.date).getDay()]).reverse();
+  };
+  const quotaOf = type => (cur && sq.hasQuota[type] ? cur[type].quota : null);
   const row = (type, cls, color) => {
     const days = daysOf(type);
-    const dots = [0, 1].map(i => `<div class="dot ${days[i] ? cls : ''}" aria-label="${days[i] ? 'erledigt' : 'offen'}">${days[i] || ''}</div>`).join('');
-    const qq = q[type];
+    const dots = [0, 1].map(i => `<div class="dot ${days[i] ? cls : ''}" aria-label="${days[i] ? 'erledigt' : 'offen'}">${esc(days[i] || '')}</div>`).join('');
+    const qv = quotaOf(type);
+    const ok = qv == null || qv >= PLAN.target;
     return `<div class="week-row">
       <span class="week-row-name" style="color:${color}">${TYPE_LABEL[type]}</span>
-      <span class="week-quota ${qq.ok ? '' : 'is-bad'}" title="Kumulierte Quote seit KW 48/2026">${qq.pct == null ? '' : `${pct(qq.pct)}${qq.ok ? '' : ' ⚠'}`}</span>
+      <span class="week-quota ${ok ? '' : 'is-bad'}" title="Quote kum. laut Google Sheet">${qv == null ? '' : `${pct(qv)}${ok ? '' : ' ⚠'}`}</span>
       <div class="week-dots">${dots}</div>
     </div>`;
   };
+  const stand = cur && sq.fetchedAt ? `<div class="dim small">Quote aus Google Sheet · Stand: ${fmtStand(sq.fetchedAt)}${sq.loading ? ' · aktualisiere …' : ''}</div>` : '';
   $('weekCard').innerHTML = `
     <div class="week-label">KW ${week} · ${weekRange(ws)}</div>
     ${row('44', 'filled-red', 'var(--red)')}
-    ${row('kieser', 'filled-orange', 'var(--orange)')}`;
+    ${row('kieser', 'filled-orange', 'var(--orange)')}
+    ${stand}`;
 
   // Hinweise
   const banners = [];
@@ -52,13 +104,14 @@ export function renderHeader({ store, state }) {
     banners.push(`<div class="banner banner-info">Neue Version verfügbar
       <button class="link-btn" data-action="applyUpdate">Jetzt aktualisieren</button></div>`);
   }
+  // Rote Warnung nur aus dem Sheet; ohne URL keine Quote
   for (const type of ['44', 'kieser']) {
-    const qq = q[type];
-    if (!qq.ok) {
-      banners.push(`<div class="banner banner-bad" role="alert">⚠ ${TYPE_LABEL[type]}-Quote ${pct(qq.pct)} – unter dem 80-%-Ziel
-        (${qq.done}/${qq.due})${qq.reachable ? '' : ' · Jahresziel nicht mehr erreichbar'}</div>`);
+    const qv = quotaOf(type);
+    if (qv != null && qv < PLAN.target) {
+      banners.push(`<div class="banner banner-bad" role="alert">⚠ ${TYPE_LABEL[type]}-Quote ${pct(qv)} – unter dem 80-%-Ziel</div>`);
     }
   }
+  banners.push(...sheetBanners(sq));
   const viol = restViolations(sessions).filter(v => weekStart(v.second.date) === ws);
   for (const v of viol) {
     banners.push(`<div class="banner banner-warn">Ruhetag fehlt: ${TYPE_LABEL[v.type]} am ${fmtDayShort(v.first.date)} und ${fmtDayShort(v.second.date)}</div>`);
@@ -416,36 +469,49 @@ function renderList({ store, state }) {
   return h;
 }
 
-function renderTrends({ store }) {
-  const sessions = store.sessions();
-  const hrMax = store.settings.hrMax;
-  const q = quota(sessions);
-  const tiles = ['44', 'kieser'].map(type => {
-    const qq = q[type];
-    return `<div class="tile ${qq.ok ? '' : 'is-bad'}">
+/** Quote-Kacheln und Wochen-Säulen aus dem Sheet; ohne URL ein Hinweis statt Quote. */
+function quotaSection(ctx) {
+  const sq = sheetQuota(ctx);
+  if (!sq) {
+    return `<div class="card note">Die Quote kommt aus deinem Google Sheet. Trage die Sheet-URL in
+      <button class="link-btn" data-action="tab" data-tab="settings">Setup</button> ein.</div>`;
+  }
+  const cur = sq.current;
+  if (!cur) return sheetBanners(sq).join('') || '<div class="empty">Lade Sheet …</div>';
+  const tiles = ['44', 'kieser'].filter(t => sq.hasQuota[t]).map(type => {
+    const qv = cur[type].quota;
+    const ok = qv == null || qv >= PLAN.target;
+    return `<div class="tile ${ok ? '' : 'is-bad'}">
       <div class="tile-label">${TYPE_LABEL[type]}-QUOTE</div>
-      <div class="tile-val mono">${pct(qq.pct)}</div>
-      <div class="tile-sub">${qq.done}/${qq.due} Einheiten · Ziel 80 %</div>
-      <div class="tile-sub">Best case Jahr: ${pct(qq.bestCase)}</div>
+      <div class="tile-val mono">${pct(qv)}</div>
+      <div class="tile-sub">Diese Woche ${cur[type].done ?? '–'}/${cur[type].soll ?? '–'} · Ziel 80 %</div>
     </div>`;
   }).join('');
 
   // Wochen-Säulen je Typ (getrennte Diagramme statt zweier Farben in einem)
-  const cur = weekStart(new Date());
-  const weeks = planWeeks().filter(w => w <= cur);
-  const counts = weekCounts(sessions);
+  const past = sq.weeks.filter(w => w.start ? w.start <= cur.start : true).slice(-26);
   const weekBars = type => barChart({
     id: `weeks-${type}`,
-    title: `${TYPE_LABEL[type]} pro Woche (Soll 2)`,
+    title: `${TYPE_LABEL[type]} pro Woche laut Sheet (Soll 2)`,
     color: type === '44' ? 'var(--red)' : 'var(--orange)',
     max: 3,
     ref: { y: 2, label: 'Soll' },
-    bars: weeks.map(w => {
-      const n = counts.get(w)?.[type] ?? 0;
-      return { label: `KW${isoWeek(w).week}`, v: n, tip: `<b>KW ${isoWeek(w).week}</b><br>${n} × ${TYPE_LABEL[type]}` };
+    bars: past.map(w => {
+      const n = w[type].done ?? 0;
+      const q = w[type].quota;
+      return { label: `KW${w.kw ?? ''}`, v: n, tip: `<b>KW ${w.kw ?? '–'}</b><br>${n} × ${TYPE_LABEL[type]}<br>Quote kum. ${pct(q)}` };
     }),
-    summary: `${TYPE_LABEL[type]}-Einheiten pro Woche seit KW 48/2026`,
+    summary: `${TYPE_LABEL[type]}-Einheiten pro Woche laut Google Sheet`,
   });
+  return `${sheetBanners(sq).join('')}<div class="tiles">${tiles}</div>
+    <div class="dim small center">Stand: ${fmtStand(sq.fetchedAt)}</div>
+    <div class="card">${weekBars('44')}</div>
+    <div class="card">${weekBars('kieser')}</div>`;
+}
+
+function renderTrends({ store, state }) {
+  const sessions = store.sessions();
+  const hrMax = store.settings.hrMax;
 
   const s44 = sessions.filter(s => s.type === '44' && !s.withoutStrap && s.intervals?.some(i => i && i.valid)).reverse();
   const label = s => { const d = toDate(s.date); return `${d.getDate()}.${d.getMonth() + 1}.`; };
@@ -464,9 +530,7 @@ function renderTrends({ store }) {
     label: label(s), y: s.recovery.drop, tip: `<b>${fmtDayShort(s.date)}</b><br>−${s.recovery.drop} bpm in 60 s<br>${s.recovery.start} → ${s.recovery.end}`,
   }));
 
-  return `<div class="tiles">${tiles}</div>
-    <div class="card">${weekBars('44')}</div>
-    <div class="card">${weekBars('kieser')}</div>
+  return `${quotaSection({ store, state })}
     <div class="card">${lineChart({ id: 'iv', title: 'Ø-HF je Intervall (Linie = Mittel, Strich = I1–I4-Spanne)', points: ivPoints, color: 'var(--red)', range: true, band: { lo: min, hi: max, label: `Zone ${min}–${max}` }, summary: 'Durchschnittliche Herzfrequenz der Intervalle je Einheit' })}</div>
     <div class="card">${lineChart({ id: 'max', title: 'Max-HF je Einheit', points: maxPoints, color: 'var(--red)', ref: { y: hrMax, label: `HFmax ${hrMax}` }, summary: 'Maximale Herzfrequenz je Einheit' })}</div>
     <div class="card">${lineChart({ id: 'rec', title: 'Erholungs-HF: Abfall in 60 s (höher = besser)', points: recPoints, color: 'var(--blue)', summary: 'Herzfrequenzabfall 60 Sekunden nach dem letzten Intervall' })}</div>`;
@@ -477,41 +541,40 @@ function renderTrends({ store }) {
 export function renderDash({ store, state }) {
   const el = $('dashArea');
   if (!el) return;
-  const { csvUrl } = store.settings;
-  if (!csvUrl) {
-    el.innerHTML = `<div class="card note">Trage in den <button class="link-btn" data-action="tab" data-tab="settings">Einstellungen</button>
-      die URL einer veröffentlichten Google-Sheet-CSV ein.</div>`;
+  const sq = sheetQuota({ store, state });
+  if (!sq) {
+    el.innerHTML = `<div class="card note">Trage in <button class="link-btn" data-action="tab" data-tab="settings">Setup</button>
+      die URL deines Google Sheets ein.</div>`;
     return;
   }
-  const sh = state.sheet;
-  let body = '';
-  if (sh.status === 'loading') body = '<div class="empty">Lade …</div>';
-  else if (sh.status === 'error') body = `<div class="banner banner-bad">${esc(sh.error)}</div>`;
-  else if (sh.status === 'ok') {
-    const res = analyzeSheet(parseCSV(sh.text));
-    const local = quota(store.sessions());
-    if (sh.cached) body += `<div class="banner banner-warn">Offline – zeige Stand vom ${new Date(sh.fetchedAt).toLocaleString('de-DE')}${sh.error ? ` (${esc(sh.error)})` : ''}</div>`;
-    if (!res.found) {
-      body += `<div class="banner banner-warn">${esc(res.reason)}</div>`;
-    } else {
-      body += `<div class="tiles">${['44', 'kieser'].map(type => {
-        const r = res[type];
-        if (!r) return '';
-        const ok = r.pct == null || r.pct >= PLAN.target;
-        return `<div class="tile ${ok ? '' : 'is-bad'}"><div class="tile-label">${TYPE_LABEL[type]} · SHEET</div>
-          <div class="tile-val mono">${pct(r.pct)}</div><div class="tile-sub">${r.done}/${r.due} · App: ${pct(local[type].pct)}</div></div>`;
-      }).join('')}</div>`;
-      body += `<div class="card"><div class="week-label">LETZTE WOCHEN</div><table class="sheet-table">
-        <thead><tr><th>Woche</th><th>4×4</th><th>Kieser</th></tr></thead><tbody>
-        ${res.weeks.slice(-12).reverse().map(w => `<tr><td>${esc(w.label || '–')}</td><td class="mono">${w['44']}</td><td class="mono">${w.kieser}</td></tr>`).join('')}
-        </tbody></table></div>`;
-    }
-    body += `<div class="dim small center">Abgerufen: ${new Date(sh.fetchedAt).toLocaleString('de-DE')}</div>`;
+  let body = sheetBanners(sq).join('');
+  if (sq.status === 'loading') body += '<div class="empty">Lade …</div>';
+  if (sq.found) {
+    const upto = sq.current?.start;
+    const rows = sq.weeks.filter(w => !upto || !w.start || w.start <= upto).slice(-12).reverse();
+    const cell = (w, t) => `<td class="mono">${w[t].done ?? '–'}/${w[t].soll ?? '–'}</td><td class="mono">${pct(w[t].quota)}</td>`;
+    body += `<div class="card"><div class="week-label">LETZTE WOCHEN LAUT SHEET</div><table class="sheet-table">
+      <thead><tr><th>KW</th><th>4×4</th><th>Quote</th><th>Kieser</th><th>Quote</th></tr></thead><tbody>
+      ${rows.map(w => `<tr${w === sq.current ? ' class="is-current"' : ''}><td>${esc(String(w.kw ?? '–'))}</td>${cell(w, '44')}${cell(w, 'kieser')}</tr>`).join('')}
+      </tbody></table></div>`;
+    body += `<div class="dim small center">Stand: ${fmtStand(sq.fetchedAt)}</div>`;
   }
-  el.innerHTML = `<div class="center" style="margin-bottom:12px"><button class="btn btn-muted btn-sm" data-action="loadSheet">Neu laden</button></div>${body}`;
+  el.innerHTML = `<div class="center" style="margin-bottom:12px"><button class="btn btn-muted btn-sm" data-action="loadSheet" ${sq.loading ? 'disabled' : ''}>${sq.loading ? 'Lade …' : 'Neu laden'}</button></div>${body}`;
 }
 
 // ───────────────────────── Einstellungen ─────────────────────────
+
+function sheetSettingsStatus(ctx) {
+  const sq = sheetQuota(ctx);
+  if (!sq) return '<div class="small">Keine URL – es wird keine Quote angezeigt.</div>';
+  if (sq.status === 'loading') return '<div class="small">Lade Sheet …</div>';
+  if (sq.status === 'error') return `<div class="banner banner-bad">${esc(sq.error)}</div>`;
+  const parts = [];
+  if (sq.found) parts.push(`✓ ${sq.weeks.length} Wochen gelesen${sq.current ? `, laufende KW ${esc(String(sq.current.kw ?? ''))} gefunden` : ', laufende KW fehlt'}`);
+  else if (sq.reason) parts.push(esc(sq.reason));
+  if (sq.fetchedAt) parts.push(`Stand: ${fmtStand(sq.fetchedAt)}`);
+  return `<div class="small">${parts.join(' · ')}</div>${sq.error ? `<div class="banner banner-warn">${esc(sq.error)}</div>` : ''}`;
+}
 
 export function renderSettings({ store, state }) {
   const el = $('settingsArea');
@@ -540,11 +603,17 @@ export function renderSettings({ store, state }) {
       <button class="btn btn-muted btn-sm" data-action="testCue">Signal testen</button>
     </div>
 
-    <div class="card"><div class="week-label">DASHBOARD (GOOGLE SHEET)</div>
-      ${toggle('dashboardEnabled', 'Dashboard-Tab anzeigen')}
-      <label class="field"><span>Veröffentlichte CSV-URL</span>
-        <input type="url" id="setCsvUrl" value="${esc(s.csvUrl)}" placeholder="https://docs.google.com/spreadsheets/d/e/…/pub?output=csv" data-change="csvUrl"></label>
-      <div class="dim small">Wird nur auf diesem Gerät gespeichert. Erwartete Spalten: KW · 4×4 · Kieser.</div>
+    <div class="card"><div class="week-label">GOOGLE SHEET (QUOTE)</div>
+      <label class="field"><span>Sheet-URL</span>
+        <input type="url" id="setCsvUrl" value="${esc(s.csvUrl)}" placeholder="https://docs.google.com/spreadsheets/d/…/gviz/tq?tqx=out:csv&amp;sheet=Tabellenblatt1" data-change="csvUrl"
+          autocomplete="off" autocapitalize="off" spellcheck="false" ${state.sheetUrlError ? 'aria-invalid="true"' : ''}></label>
+      ${state.sheetUrlError ? `<div class="banner banner-bad">${esc(state.sheetUrlError)}</div>` : ''}
+      ${sheetSettingsStatus({ store, state })}
+      <div class="dim small">Erlaubt: gviz-Link (…/spreadsheets/d/&lt;ID&gt;/gviz/tq?tqx=out:csv&amp;sheet=…) bei „Jeder mit dem Link: Betrachter“
+        oder ein „Im Web veröffentlichen“-CSV-Link. Die URL bleibt nur in diesem Browser gespeichert.
+        Quote und rote Warnung kommen ausschließlich aus dem Sheet (Spalten „Quote kum.“); App-Einträge zählen nicht mit.</div>
+      ${s.csvUrl ? '<button class="btn btn-muted btn-sm" data-action="loadSheet">Jetzt neu laden</button>' : ''}
+      ${toggle('dashboardEnabled', 'Sheet-Tab anzeigen')}
     </div>
 
     <div class="card"><div class="week-label">DATEN</div>

@@ -20,21 +20,23 @@ kein Backend – läuft auf GitHub Pages unter `/trainings-app/` und offline.
   X ist dann der gemessene Spitzenwert (Regel 3) bzw. der Wert, bei dem die Ø-Intervall-HF bei 90 % läge –
   höchstens +5 bpm pro Schritt (Regel 1/2). **Nichts wird automatisch geändert**: Übernehmen nur per Button.
   Zusätzlich wird die **Erholungs-HF** gemessen (Abfall in 60 s nach Intervall 4, mit 3-s-Mittelwerten).
-- **Woche & Quote:** 2 + 2 Slots pro Woche, kumulierte Quote je Typ seit KW 48/2026 (bis KW 46/2027) gegen 80 %.
-  Rote Warnung im Kopf, wenn eine Quote darunter liegt; Hinweis, wenn zwischen gleichen Einheiten kein Ruhetag lag.
+- **Woche & Quote:** 2 + 2 Slots pro Woche. Die Quote (4×4 und Kieser getrennt) kommt **aus deinem Google Sheet**
+  (Spalten „Quote kum.“ der laufenden Kalenderwoche); rote Warnung im Kopf, wenn eine Quote unter 80 % liegt.
+  Ohne Sheet-URL zeigt die App keine Quote. Hinweis, wenn zwischen gleichen App-Einheiten kein Ruhetag lag.
 - **Verlauf & Trends:** Liste nach Kalenderwochen mit Intervall-Details; Diagramme (Inline-SVG, mit Tooltip) für Einheiten
   pro Woche, Ø-HF je Intervall, Max-HF und Erholungs-HF.
 - **Kieser:** Abhaken mit Datum (auch nachträglich) und optionaler Notiz.
 - **Daten:** lokal im Browser (`localStorage`), JSON-Export/-Import, „Daten löschen“ mit Bestätigung in zwei Schritten.
   Daten der alten Single-File-Version werden beim ersten Start automatisch übernommen.
-- **Optionales Dashboard:** lädt eine veröffentlichte Google-Sheet-CSV (URL nur in den Einstellungen) und zeigt die Quote.
+- **Sheet-Tab (optional):** Tabelle der letzten Wochen laut Sheet (erledigt/Soll und Quote je Typ).
 
-### Wie die Quote gerechnet wird
+### Woher die Quote kommt
 
-Pro Typ zählen höchstens 2 Einheiten je Woche (Mehrleistung gleicht keine andere Woche aus). Abgeschlossene Wochen
-gehen mit Soll 2 ein, die laufende Woche nur mit dem, was schon erledigt ist – sonst würde die Quote jeden Montag
-einbrechen. Eine abgebrochene 4×4 (weniger als 4 Intervalle) zählt nicht. „Best case Jahr“ zeigt, welcher Jahreswert
-noch möglich ist, wenn ab jetzt jede Einheit klappt.
+Quelle der Quote ist ausschließlich das Google Sheet. Die App rechnet sie nicht selbst: Sie nimmt die Zeile der
+laufenden ISO-Kalenderwoche (Spalte „Woche ab“ = Montag) und daraus „4×4 Quote kum.“ bzw. „Kieser Quote kum.“.
+Die in der App erfassten Einheiten erscheinen im Verlauf und in den HF-Diagrammen, fließen aber **nicht** in die
+Quote ein. Die Punkte „diese Woche“ im Kopf zeigen bei gesetzter URL ebenfalls den Stand laut Sheet
+(Wochentag aus Einträgen wie „So. 13.12.“).
 
 ## GitHub Pages aktivieren
 
@@ -88,25 +90,46 @@ Es gibt keine Abhängigkeiten; `package.json` dient nur für die Skripte und `"t
 | `js/store.js` | Speicher, Migration, Export/Import |
 | `js/charts.js` | Inline-SVG-Diagramme mit Tooltip |
 | `js/feedback.js` | Ton, Vibration, Wake Lock |
-| `js/dashboard.js` | Google-Sheet-CSV laden und auswerten |
+| `js/dashboard.js` | Google Sheet laden (mit Cache), URL prüfen, Quote der laufenden Woche lesen |
 | `sw.js` | Service Worker (Offline-Cache) |
 
 **Neue Version ausliefern:** Bei Änderungen an App-Dateien `VERSION` in `sw.js` erhöhen. Die App zeigt dann
 „Neue Version verfügbar“; das Update wird erst nach Antippen aktiv (nie mitten im Training).
 
-### Google-Sheet-Dashboard einrichten
+### Google Sheet anbinden (Quelle der Quote)
 
-1. Tabelle mit Kopfzeile, z. B. `KW | 4×4 | Kieser` (Zahlen oder Häkchen wie `x`/`✓`; mehrere Spalten pro Typ wie
-   `4x4 #1`, `4x4 #2` werden addiert).
-2. In Google Sheets: **Datei → Freigeben → Im Web veröffentlichen** → Tabellenblatt wählen → Format **CSV** → Link kopieren.
-3. In der App: *Setup → Dashboard-Tab anzeigen* einschalten und den Link eintragen.
+**Erwarteter Aufbau** (eine Zeile pro Kalenderwoche, Kopfzeile in Zeile 1):
 
-Der Link wird nur auf dem Gerät gespeichert, nicht im Code. Achtung: Ein veröffentlichtes Sheet ist für jeden mit dem
-Link lesbar.
+`KW | Woche ab | 4×4 #1 | 4×4 #2 | Kieser #1 | Kieser #2 | 4×4 erledigt | 4×4 Soll | 4×4 Quote kum. | Kieser erledigt | Kieser Soll | Kieser Quote kum.`
+
+- „Woche ab“ als Datum `TT.MM.JJJJ` (Montag der Woche).
+- Quoten als Anteil (`0,5`) oder Prozent (`50%`); deutsches Zahlenformat mit Komma wird verstanden.
+  Fehlerwerte wie `#DIV/0!` gelten als „keine Quote“.
+- In den Slot-Spalten (`#1`, `#2`) z. B. `So. 13.12.` oder `x`.
+
+**Schritt 1 – Sheet lesbar machen** (eine der beiden Varianten):
+
+- **(b) gviz-Link, empfohlen:** In Google Sheets **Teilen → Allgemeiner Zugriff → „Jeder, der über den Link verfügt“ →
+  Betrachter**. Dann die URL so zusammensetzen (`<ID>` = der Teil zwischen `/d/` und `/edit` in der Adresszeile,
+  `sheet=` = Name des Tabellenblatts):
+  `https://docs.google.com/spreadsheets/d/<ID>/gviz/tq?tqx=out:csv&sheet=Tabellenblatt1`
+- **(a) Im Web veröffentlichen:** **Datei → Freigeben → Im Web veröffentlichen** → Tabellenblatt wählen → Format
+  **Kommagetrennte Werte (.csv)** → **Veröffentlichen** → Link kopieren (endet auf `output=csv`).
+
+**Schritt 2 – in der App eintragen:** *Setup → Google Sheet (Quote) → Sheet-URL* einfügen. Die App prüft das Format,
+lädt sofort und zeigt „✓ … Wochen gelesen · Stand: …“. Optional *Sheet-Tab anzeigen* einschalten.
+
+**Wann geladen wird:** beim Start, beim Zurückkehren in die App (höchstens alle 2 Minuten, nie während einer Einheit)
+und per „Jetzt neu laden“. Schlägt das Laden fehl (offline, CORS, Freigabe entfernt), zeigt die App eine verständliche
+Meldung und nutzt den zuletzt erfolgreich geladenen Stand mit Zeitstempel („Stand: …“).
+
+**Datenschutz:** Die URL steht nicht im Code und nicht im Repository; sie wird nur im Browser gespeichert und auch
+nicht in den JSON-Export geschrieben. Beide Varianten bedeuten aber: **Wer den Link kennt, kann das Sheet lesen.**
 
 ## Datenschutz
 
-Alle Trainingsdaten bleiben im Browser des Geräts. Es gibt keinen Server, kein Tracking, und die Schriften sind
+Alle in der App erfassten Trainingsdaten bleiben im Browser des Geräts. Einzige Verbindung nach außen ist – falls
+eingetragen – das Lesen des Google Sheets. Es gibt keinen Server, kein Tracking, und die Schriften sind
 selbst gehostet (keine Verbindung zu Google Fonts). Regelmäßig per JSON exportieren, denn beim Löschen der Browserdaten
 gehen auch die Trainingsdaten verloren.
 
