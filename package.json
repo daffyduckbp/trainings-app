@@ -1,0 +1,13 @@
+{
+  "name": "trainings-app",
+  "version": "2.0.0",
+  "private": true,
+  "description": "PWA für Norweger-4×4 mit Polar H10 und Kieser-Log",
+  "type": "module",
+  "scripts": {
+    "test": "node tests/run.js",
+    "icons": "node tools/make-icons.mjs",
+    "serve": "npx --yes http-server -c-1 -p 8080 ."
+  },
+  "engines": { "node": ">=18" }
+}
