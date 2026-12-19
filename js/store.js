@@ -15,7 +15,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
   vibration: true,
   dashboardEnabled: false,
   csvUrl: '',             // Google-Sheet-URL (Quelle der Quote), nur im Browser gespeichert, nie exportiert
+  writeUrl: '',           // Apps-Script-Web-App zum Eintragen ins Sheet, nur im Browser, nie exportiert
+  writeToken: '',         // Schlüssel für die Web-App, nur im Browser, nie exportiert
 });
+
+const LOCAL_ONLY = ['csvUrl', 'writeUrl', 'writeToken'];
 
 const empty = () => ({ schema: SCHEMA, settings: { ...DEFAULT_SETTINGS }, sessions: [], suggestion: null });
 
@@ -26,7 +30,10 @@ export function sanitizeSettings(s = {}) {
   if (Number.isFinite(hr)) out.hrMax = clamp(hr, 120, 230);
   if (['auto', 'dark', 'light'].includes(s.theme)) out.theme = s.theme;
   for (const k of ['sound', 'vibration', 'dashboardEnabled']) if (typeof s[k] === 'boolean') out[k] = s[k];
-  if (typeof s.csvUrl === 'string' && (s.csvUrl === '' || /^https:\/\//i.test(s.csvUrl.trim()))) out.csvUrl = s.csvUrl.trim();
+  for (const k of ['csvUrl', 'writeUrl']) {
+    if (typeof s[k] === 'string' && (s[k] === '' || /^https:\/\//i.test(s[k].trim()))) out[k] = s[k].trim();
+  }
+  if (typeof s.writeToken === 'string') out.writeToken = s.writeToken.trim().slice(0, 200);
   return out;
 }
 
@@ -129,9 +136,10 @@ export function createStore(storage = globalThis.localStorage) {
 
     setSuggestion(sug) { data.suggestion = sug; return commit(); },
 
-    /** Komplettes Backup als JSON-Text (ohne Sheet-URL: die bleibt im Browser). */
+    /** Komplettes Backup als JSON-Text (ohne Sheet-URLs und Schlüssel: die bleiben im Browser). */
     exportJSON() {
-      const { csvUrl, ...settings } = data.settings;
+      const settings = { ...data.settings };
+      for (const k of LOCAL_ONLY) delete settings[k];
       return JSON.stringify({ app: 'trainings-app', exportedAt: new Date().toISOString(), ...data, settings }, null, 2);
     },
 
@@ -152,7 +160,8 @@ export function createStore(storage = globalThis.localStorage) {
         data.sessions.push(s); ids.add(s.id); added++;
       }
       if (parsed.settings) {
-        const { csvUrl, ...rest } = parsed.settings; // Sheet-URL nie aus Dateien übernehmen
+        const rest = { ...parsed.settings };
+        for (const k of LOCAL_ONLY) delete rest[k]; // Sheet-URLs und Schlüssel nie aus Dateien übernehmen
         data.settings = sanitizeSettings({ ...data.settings, ...rest });
       }
       if (!commit()) throw new Error('Speichern fehlgeschlagen (Speicher voll?).');
