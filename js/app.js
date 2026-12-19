@@ -5,11 +5,12 @@ import { WorkoutSession, PHASES } from './session.js';
 import { evaluate } from './adaptive.js';
 import { ScreenAwake, cue, unlockAudio } from './feedback.js';
 import { loadSheet, clearSheetCache, readSheetCache, parseCSV, analyzeSheet, checkSheetUrl } from './dashboard.js';
+import { syncPending, checkWriteUrl, pendingSessions } from './sheetsync.js';
 import { attachChartTooltips } from './charts.js';
 import { localDay, toDate } from './util.js';
 import * as ui from './ui.js';
 
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const TABS = ['44', 'kieser', 'log', 'dash', 'settings'];
 
 // ── Infrastruktur ──
@@ -36,6 +37,7 @@ const state = {
   resumeSnap: null,
   bleError: null,
   sheet: { status: 'off' },   // Google Sheet: off | loading | ok | error (+ analysis, fetchedAt, cached, error)
+  sync: { running: false, error: null, at: null }, // Eintragen ins Sheet über Apps Script
   installPrompt: null,
   updateReady: false,
   persisted: false,
@@ -111,6 +113,7 @@ function saveRecord() {
   state.lastSaved = store.addSession(rec);
   if (!state.lastSaved) toast('Speichern fehlgeschlagen – Speicher voll?');
   requestPersist();
+  if (state.lastSaved) pushToSheet();
 }
 
 function endSession({ save }) {
@@ -219,6 +222,7 @@ const actions = {
     requestPersist();
     toast('Kieser eingetragen ✓');
     render();
+    pushToSheet();
   },
 
   arm: el => {
@@ -243,6 +247,7 @@ const actions = {
     state.addOpen = false;
     toast('Eingetragen ✓');
     render();
+    pushToSheet();
   },
 
   theme: el => { store.updateSettings({ theme: el.dataset.theme }); applyTheme(); render(); },
@@ -266,6 +271,7 @@ const actions = {
   },
 
   loadSheet: () => refreshSheet(),
+  syncSheet: () => pushToSheet({ verbose: true }),
 
   async install() {
     const p = state.installPrompt;
@@ -304,6 +310,23 @@ const changes = {
     state.sheet = { status: 'off' };
     toast(v ? 'URL gespeichert – lade Sheet …' : 'URL entfernt – keine Quote mehr');
     refreshSheet();
+  },
+  writeUrl: el => {
+    const v = el.value.trim();
+    if (v) {
+      const chk = checkWriteUrl(v);
+      if (!chk.ok) { state.writeUrlError = chk.error; render(); return; }
+    }
+    state.writeUrlError = null;
+    if (v !== store.settings.writeUrl) { store.updateSettings({ writeUrl: v }); toast(v ? 'Eintragen-URL gespeichert' : 'Eintragen ins Sheet aus'); }
+    render();
+    pushToSheet({ verbose: true });
+  },
+  writeToken: el => {
+    store.updateSettings({ writeToken: el.value });
+    toast('Schlüssel gespeichert');
+    render();
+    pushToSheet({ verbose: true });
   },
   async import(el) {
     const file = el.files?.[0];
@@ -347,6 +370,24 @@ async function refreshSheet() {
   }
   state.sheetLoadedAt = Date.now();
   render();
+}
+
+/**
+ * Offene Einheiten ins Sheet eintragen; danach die Quote neu laden.
+ * verbose: auch Erfolg/„nichts zu tun“ als Meldung zeigen.
+ */
+async function pushToSheet({ verbose = false } = {}) {
+  const { writeUrl, writeToken } = store.settings;
+  if (!writeUrl || !writeToken || state.sync.running) return;
+  if (!pendingSessions(store.sessions()).length) { if (verbose) toast('Alles schon im Sheet ✓'); return; }
+  state.sync = { ...state.sync, running: true };
+  render();
+  const r = await syncPending(store);
+  state.sync = { running: false, error: r.error, at: new Date().toISOString() };
+  if (r.error) toast(`Nicht ins Sheet eingetragen: ${r.error}`);
+  else if (r.sent) toast(`${r.sent === 1 ? 'Einheit' : `${r.sent} Einheiten`} ins Sheet eingetragen ✓`);
+  render();
+  if (r.sent) { state.sheetLoadedAt = 0; setTimeout(refreshSheet, 1500); } // Google braucht einen Moment für die CSV
 }
 
 function setTab(t) {
@@ -430,10 +471,13 @@ if ('serviceWorker' in navigator) {
   if (cached) applySheet(cached);
   render();
   refreshSheet();
+  pushToSheet();
 })();
 
 // Beim Zurückkehren in die App das Sheet aktualisieren (höchstens alle 2 Minuten, nie im Training)
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible' || session.state === 'running') return;
   if (Date.now() - (state.sheetLoadedAt || 0) > 120e3) refreshSheet();
+  pushToSheet();
 });
+window.addEventListener('online', () => pushToSheet());

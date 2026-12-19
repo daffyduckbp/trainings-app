@@ -5,8 +5,9 @@ import { analyzeInterval, evaluate, recoveryHr, sessionMostlyAbove, zoneBounds }
 import { PHASES, TOTAL, LAST_WORK_END, phaseAt, WorkoutSession, downsample } from '../js/session.js';
 import { isoWeek, weekStart, planWeeks, quota, restViolations, wouldViolateRest, PLAN } from '../js/plan.js';
 import { createStore, memoryStorage, sanitizeSettings } from '../js/store.js';
-import { parseCSV, analyzeSheet, parseNumber, parseQuota, parseDateDE, checkSheetUrl, loadSheet, readSheetCache } from '../js/dashboard.js';
+import { parseCSV, analyzeSheet, quotaPeriod, parseNumber, parseQuota, parseDateDE, checkSheetUrl, loadSheet, readSheetCache } from '../js/dashboard.js';
 import { localDay, dayDiff, esc, fmtTime } from '../js/util.js';
+import { checkWriteUrl, sessionPayload, sendSession, syncPending, pendingSessions } from '../js/sheetsync.js';
 
 // Tests werden gesammelt und am Ende nacheinander ausgeführt (auch asynchrone).
 let passed = 0, failed = 0;
@@ -324,6 +325,87 @@ test('Daten löschen entfernt auch Altdaten', () => {
   assert.equal(createStore(storage).settings.hrMax, 177);
 });
 
+// ───────────────────────── Ins Sheet eintragen ─────────────────────────
+group('Sheet schreiben');
+test('Web-App-URL: nur script.google.com/macros/s/…/exec', () => {
+  assert.equal(checkWriteUrl('https://script.google.com/macros/s/AKfy-cb_123/exec').ok, true);
+  assert.equal(checkWriteUrl('https://script.google.com/macros/s/AKfy/dev').ok, false);
+  assert.equal(checkWriteUrl('https://evil.example/macros/s/x/exec').ok, false);
+  assert.equal(checkWriteUrl('kein link').ok, false);
+});
+test('Payload 4×4: Tag, Woche, Intervalle in Prozent, ohne Sekundenverlauf', () => {
+  const p = sessionPayload({
+    id: 'x1', type: '44', date: new Date(2026, 11, 18, 17).toISOString(), durationSec: 2280, completed: true,
+    hrMaxUsed: 177, avgHr: 140, maxHr: 170, avgWorkHr: 160, recovery: { start: 165, end: 130, drop: 35 },
+    intervals: [{ n: 240, avg: 158, max: 166, inZone: 180, above: 12, below: 48, valid: true }, null, null, null],
+    trace: [1, 2, 3],
+  });
+  assert.equal(p.day, '2026-12-18');
+  assert.equal(p.week, '2026-12-14');
+  assert.equal(p.counts, true);
+  assert.equal(p.manual, false);
+  assert.equal(p.durationMin, 38);
+  assert.deepEqual(p.intervals[0], { avg: 158, max: 166, inZonePct: 75, abovePct: 5, valid: true });
+  assert.equal(p.intervals[1], null);
+  assert.equal(p.recoveryDrop, 35);
+  assert.equal('trace' in p, false);
+});
+test('Payload: abgebrochenes 4×4 zählt nicht, Kieser nachgetragen', () => {
+  assert.equal(sessionPayload({ id: 'a', type: '44', date: '2026-12-16T10:00:00Z', durationSec: 900, completed: false }).counts, false);
+  const k = sessionPayload({ id: 'b', type: 'kieser', date: new Date(2026, 11, 16, 12).toISOString(), manual: true, note: 'LE' });
+  assert.equal(k.counts, true);
+  assert.equal(k.manual, true);
+  assert.equal(k.note, 'LE');
+  assert.equal('intervals' in k, false);
+});
+test('Senden: text/plain ohne Preflight, Token im Body, Fehler verständlich', async () => {
+  let req;
+  const ok = async (u, o) => { req = o; return { ok: true, status: 200, text: async () => '{"ok":true,"status":"eingetragen"}' }; };
+  assert.deepEqual(await sendSession('u', 'geheim', { id: 'x' }, ok), { ok: true, status: 'eingetragen' });
+  assert.equal(req.method, 'POST');
+  assert.match(req.headers['Content-Type'], /^text\/plain/);
+  assert.deepEqual(JSON.parse(req.body), { token: 'geheim', session: { id: 'x' } });
+  const bad = async () => ({ ok: true, status: 200, text: async () => '{"ok":false,"error":"token"}' });
+  assert.match((await sendSession('u', 't', {}, bad)).error, /Schlüssel/);
+  const html = async () => ({ ok: true, status: 200, text: async () => '<html>Anmelden</html>' });
+  assert.match((await sendSession('u', 't', {}, html)).error, /JSON/);
+  const off = async () => { throw new TypeError('Failed to fetch'); };
+  assert.match((await sendSession('u', 't', {}, off)).error, /offline/);
+});
+test('syncPending: sendet offene Einheiten, markiert sie, bricht bei Fehler ab', async () => {
+  const st = createStore(memoryStorage());
+  st.updateSettings({ writeUrl: 'https://script.google.com/macros/s/A/exec', writeToken: 't' });
+  st.addSession({ id: 'a', type: 'kieser', date: '2026-12-16T11:00:00Z' });
+  st.addSession({ id: 'b', type: 'kieser', date: '2026-12-18T11:00:00Z' });
+  const sent = [];
+  let fail = false;
+  const f = async (u, o) => {
+    if (fail) throw new TypeError('offline');
+    sent.push(JSON.parse(o.body).session.id);
+    return { ok: true, status: 200, text: async () => '{"ok":true}' };
+  };
+  assert.deepEqual(await syncPending(st, f), { sent: 2, failed: 0, error: null });
+  assert.deepEqual(sent, ['a', 'b']);                  // älteste zuerst
+  assert.equal(pendingSessions(st.sessions()).length, 0);
+  st.addSession({ id: 'c', type: 'kieser', date: '2026-12-19T11:00:00Z' });
+  fail = true;
+  const r = await syncPending(st, f);
+  assert.equal(r.failed, 1);
+  assert.equal(st.sessions().find(s => s.id === 'c').sheetSync, 'error');
+  assert.equal(pendingSessions(st.sessions()).length, 1); // wird später erneut versucht
+});
+test('URL und Schlüssel fürs Eintragen werden nicht exportiert und nicht importiert', () => {
+  const a = createStore(memoryStorage());
+  a.updateSettings({ writeUrl: 'https://script.google.com/macros/s/A/exec', writeToken: 'geheim' });
+  const json = a.exportJSON();
+  assert.equal(json.includes('geheim'), false);
+  assert.equal(json.includes('script.google.com'), false);
+  const b = createStore(memoryStorage());
+  b.importJSON(JSON.stringify({ sessions: [], settings: { writeUrl: 'https://script.google.com/macros/s/X/exec', writeToken: 'x' } }));
+  assert.equal(b.settings.writeUrl, '');
+  assert.equal(b.settings.writeToken, '');
+});
+
 // ───────────────────────── Dashboard / Hilfsfunktionen ─────────────────────────
 group('dashboard & util');
 test('CSV mit Anführungszeichen, Kommas und CRLF', () => {
@@ -376,6 +458,26 @@ test('Sheet: Zeile der laufenden ISO-Woche (Montag) wird gewählt', () => {
   assert.deepEqual(a.current.kieser.slots, ['So']);
   assert.equal(a.current.kieser.done, 1);
   assert.equal(a.current['44'].done, 0);
+});
+test('Sheet KW 51: 4×4 und Kieser lesen getrennte Spalten, 33 % = 2 von 6 ab KW 49', () => {
+  const csv = [
+    'KW,Woche ab,4×4 #1,4×4 #2,Kieser #1,Kieser #2,4×4 erledigt,4×4 Soll,4×4 Quote kum.,Kieser erledigt,Kieser Soll,Kieser Quote kum.',
+    '48,23.11.2026,,,,,0,0,#DIV/0!,0,0,#DIV/0!',
+    '49,30.11.2026,Sa. 05.12.,,So. 06.12.,,1,2,"0,5",1,2,"0,5"',
+    '50,07.12.2026,,,So. 13.12.,,0,2,"0,25",1,2,"0,5"',
+    '51,14.12.2026,Mo. 14.12.,,,,1,2,"0,3333333333",0,2,"0,3333333333"',
+    '52,21.12.2026,,,,,0,2,"0,25",0,2,"0,25"',
+  ].join('\n');
+  const a = analyzeSheet(parseCSV(csv), new Date(2026, 11, 19));
+  assert.equal(a.current.kw, 51);
+  // Unterschiedliche Spalten (Kieser-Wert von KW 50 ist 0,5, 4×4 0,25)
+  assert.equal(a.weeks[2]['44'].quota, 0.25);
+  assert.equal(a.weeks[2].kieser.quota, 0.5);
+  assert.deepEqual(a.current['44'].slots, ['Mo']);
+  assert.deepEqual(a.current.kieser.slots, []);
+  assert.deepEqual(quotaPeriod(a, '44'), { fromKw: 49, toKw: 51, weeks: 3, done: 2, soll: 6 });
+  assert.deepEqual(quotaPeriod(a, 'kieser'), { fromKw: 49, toKw: 51, weeks: 3, done: 2, soll: 6 });
+  assert.equal(quotaPeriod(analyzeSheet(parseCSV(csv), new Date(2026, 10, 25)), '44'), null); // nur KW 48, Soll 0
 });
 test('Sheet: Montag gehört schon zur neuen Woche, Jahreswechsel', () => {
   const a = analyzeSheet(parseCSV(SHEET), new Date(2026, 11, 7, 0, 30));

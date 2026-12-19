@@ -1,6 +1,6 @@
 // Service Worker: App-Shell offline aus dem Cache, Updates erst nach Bestätigung.
 // Bei jeder Änderung an Dateien der App-Shell VERSION erhöhen.
-const VERSION = 'v2.1.0';
+const VERSION = 'v2.2.0';
 const CACHE = `training-${VERSION}`;
 
 // Alle Pfade relativ zum Scope (die App läuft unter /trainings-app/)
@@ -19,6 +19,7 @@ const SHELL = [
   './js/charts.js',
   './js/feedback.js',
   './js/dashboard.js',
+  './js/sheetsync.js',
   './js/util.js',
   './fonts/sora-latin.woff2',
   './fonts/plexmono-400.woff2',
