@@ -1,6 +1,6 @@
 {
   "name": "trainings-app",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "description": "PWA für Norweger-4×4 mit Polar H10 und Kieser-Log",
   "type": "module",

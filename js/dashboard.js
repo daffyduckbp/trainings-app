@@ -186,6 +186,27 @@ export function analyzeSheet(rows, today = new Date()) {
   return { found: true, weeks, current, hasQuota };
 }
 
+/**
+ * Zeitraum, über den „Quote kum.“ der laufenden Woche rechnet: von der ersten Woche mit Soll > 0
+ * bis zur laufenden Woche (inklusive, mit vollem Soll dieser Woche).
+ * @returns {{fromKw:number|null, toKw:number|null, weeks:number, done:number, soll:number}|null}
+ */
+export function quotaPeriod(analysis, type) {
+  const cur = analysis?.current;
+  if (!cur) return null;
+  const upto = analysis.weeks.slice(0, analysis.weeks.indexOf(cur) + 1);
+  const first = upto.findIndex(w => (w[type].soll ?? 0) > 0);
+  if (first < 0) return null;
+  const span = upto.slice(first);
+  return {
+    fromKw: span[0].kw,
+    toKw: cur.kw,
+    weeks: span.length,
+    done: span.reduce((a, w) => a + (w[type].done ?? 0), 0),
+    soll: span.reduce((a, w) => a + (w[type].soll ?? 0), 0),
+  };
+}
+
 function isoWeekNumber(day) {
   const [y, m, d] = day.split('-').map(Number);
   const t = new Date(Date.UTC(y, m - 1, d));

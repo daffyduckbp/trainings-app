@@ -6,6 +6,8 @@ import { PHASES, TOTAL, phaseAt } from './session.js';
 import { zoneBounds, REASON_TEXT } from './adaptive.js';
 import { lineChart, barChart } from './charts.js';
 import { bleSupported } from './ble.js';
+import { quotaPeriod } from './dashboard.js';
+import { pendingSessions } from './sheetsync.js';
 
 const $ = id => document.getElementById(id);
 const pct = x => (x == null ? '–' : `${Math.round(x * 100)} %`);
@@ -65,33 +67,35 @@ export function renderHeader({ store, state }) {
   const cur = sq?.current || null;
   const { week } = isoWeek(today);
 
-  // Erledigt diese Woche: mit Sheet aus dem Sheet, sonst aus den App-Einträgen
-  const counts = cur
-    ? { '44': cur['44'].done ?? 0, kieser: cur.kieser.done ?? 0 }
-    : appCounts;
-  // Punkte zeigen den Wochentag der erledigten Einheit
-  const daysOf = type => {
-    if (cur) {
-      const d = [...cur[type].slots];
-      while (d.length < (cur[type].done ?? 0)) d.push('✓');
-      return d;
-    }
-    return sessions.filter(s => s.type === type && countsForQuota(s) && weekStart(s.date) === ws)
-      .map(s => WEEKDAYS[toDate(s.date).getDay()]).reverse();
-  };
+  // Kreise und „Noch“-Banner immer aus den App-Einträgen dieser KW (Mo–So), wie der Verlauf.
+  // Das Sheet liefert nur die kumulierte Quote.
+  const counts = appCounts;
+  const daysOf = type => sessions.filter(s => s.type === type && countsForQuota(s) && weekStart(s.date) === ws)
+    .map(s => WEEKDAYS[toDate(s.date).getDay()]).reverse();
   const quotaOf = type => (cur && sq.hasQuota[type] ? cur[type].quota : null);
   const row = (type, cls, color) => {
     const days = daysOf(type);
     const dots = [0, 1].map(i => `<div class="dot ${days[i] ? cls : ''}" aria-label="${days[i] ? 'erledigt' : 'offen'}">${esc(days[i] || '')}</div>`).join('');
     const qv = quotaOf(type);
     const ok = qv == null || qv >= PLAN.target;
+    const per = qv == null ? null : quotaPeriod(sq, type);
+    const tip = per ? `Quote kum. laut Google Sheet: ${per.done} von ${per.soll}, KW ${per.fromKw}–${per.toKw}` : 'Quote kum. laut Google Sheet';
     return `<div class="week-row">
       <span class="week-row-name" style="color:${color}">${TYPE_LABEL[type]}</span>
-      <span class="week-quota ${ok ? '' : 'is-bad'}" title="Quote kum. laut Google Sheet">${qv == null ? '' : `${pct(qv)}${ok ? '' : ' ⚠'}`}</span>
+      <span class="week-quota ${ok ? '' : 'is-bad'}" title="${esc(tip)}">${qv == null ? '' : `${pct(qv)}${ok ? '' : ' ⚠'}`}</span>
       <div class="week-dots">${dots}</div>
     </div>`;
   };
-  const stand = cur && sq.fetchedAt ? `<div class="dim small">Quote aus Google Sheet · Stand: ${fmtStand(sq.fetchedAt)}${sq.loading ? ' · aktualisiere …' : ''}</div>` : '';
+  // Zeitraum der Quote und Abweichungen zwischen Sheet und App sichtbar machen
+  let stand = '';
+  if (cur && sq.fetchedAt) {
+    const per = quotaPeriod(sq, '44') || quotaPeriod(sq, 'kieser');
+    const range = per ? (per.fromKw === per.toKw ? `KW ${per.toKw}` : `KW ${per.fromKw}–${per.toKw}`) : '';
+    const diff = ['44', 'kieser'].filter(t => (cur[t].done ?? 0) !== counts[t])
+      .map(t => `${TYPE_LABEL[t]} ${cur[t].done ?? 0}× statt ${counts[t]}×`);
+    stand = `<div class="dim small">Quote kum. ${range} (Soll dieser Woche voll eingerechnet) · Sheet-Stand: ${fmtStand(sq.fetchedAt)}${sq.loading ? ' · aktualisiere …' : ''}</div>`
+      + (diff.length ? `<div class="dim small">Sheet zählt diese Woche ${diff.join(', ')} – Quote evtl. noch ohne neue Einheiten</div>` : '');
+  }
   $('weekCard').innerHTML = `
     <div class="week-label">KW ${week} · ${weekRange(ws)}</div>
     ${row('44', 'filled-red', 'var(--red)')}
@@ -412,6 +416,7 @@ function sessionLine(s, state, violated) {
   if (s.type === '44' && s.completed === false) flags.push('<span class="flag">abgebrochen</span>');
   if (s.withoutStrap) flags.push('<span class="flag">ohne Gurt</span>');
   if (s.manual) flags.push('<span class="flag">nachgetragen</span>');
+  if (s.sheetSync === 'error') flags.push(`<span class="flag flag-warn" title="${esc(s.sheetError || '')}">nicht im Sheet</span>`);
   if (violated) flags.push('<span class="flag flag-warn" title="Kein Ruhetag zur vorherigen gleichen Einheit">Ruhetag ⚠</span>');
   const hrInfo = s.type === '44' && (s.avgWorkHr || s.avgHr)
     ? `<span class="log-hr">Ø${s.avgWorkHr ?? s.avgHr} ↑${s.maxHr ?? '–'}${s.recovery ? ` ↓${s.recovery.drop}` : ''}</span>` : '';
@@ -469,6 +474,13 @@ function renderList({ store, state }) {
   return h;
 }
 
+/** Zeitraum der kumulierten Quote, z. B. „2 von 6 · KW 49–51“. */
+function quotaSub(sq, type) {
+  const p = quotaPeriod(sq, type);
+  if (!p) return 'Zeitraum unbekannt';
+  return `kum. ${p.done} von ${p.soll} · ${p.fromKw === p.toKw ? `KW ${p.toKw}` : `KW ${p.fromKw}–${p.toKw}`}`;
+}
+
 /** Quote-Kacheln und Wochen-Säulen aus dem Sheet; ohne URL ein Hinweis statt Quote. */
 function quotaSection(ctx) {
   const sq = sheetQuota(ctx);
@@ -484,7 +496,7 @@ function quotaSection(ctx) {
     return `<div class="tile ${ok ? '' : 'is-bad'}">
       <div class="tile-label">${TYPE_LABEL[type]}-QUOTE</div>
       <div class="tile-val mono">${pct(qv)}</div>
-      <div class="tile-sub">Diese Woche ${cur[type].done ?? '–'}/${cur[type].soll ?? '–'} · Ziel 80 %</div>
+      <div class="tile-sub">${quotaSub(sq, type)} · Ziel 80 %</div>
     </div>`;
   }).join('');
 
@@ -564,6 +576,17 @@ export function renderDash({ store, state }) {
 
 // ───────────────────────── Einstellungen ─────────────────────────
 
+function syncSettingsStatus({ store, state }) {
+  const s = store.settings;
+  if (!s.writeUrl || !s.writeToken) return '<div class="small">Aus – URL und Schlüssel fehlen.</div>';
+  const open = pendingSessions(store.sessions()).length;
+  const parts = [];
+  if (state.sync.running) parts.push('Sende …');
+  else if (state.sync.error) parts.push(`⚠ ${esc(state.sync.error)}`);
+  parts.push(open ? `${open} Einheit${open === 1 ? '' : 'en'} noch nicht im Sheet` : '✓ Alle Einheiten im Sheet');
+  return `<div class="small">${parts.join(' · ')}</div>`;
+}
+
 function sheetSettingsStatus(ctx) {
   const sq = sheetQuota(ctx);
   if (!sq) return '<div class="small">Keine URL – es wird keine Quote angezeigt.</div>';
@@ -611,9 +634,24 @@ export function renderSettings({ store, state }) {
       ${sheetSettingsStatus({ store, state })}
       <div class="dim small">Erlaubt: gviz-Link (…/spreadsheets/d/&lt;ID&gt;/gviz/tq?tqx=out:csv&amp;sheet=…) bei „Jeder mit dem Link: Betrachter“
         oder ein „Im Web veröffentlichen“-CSV-Link. Die URL bleibt nur in diesem Browser gespeichert.
-        Quote und rote Warnung kommen ausschließlich aus dem Sheet (Spalten „Quote kum.“); App-Einträge zählen nicht mit.</div>
+        Quote und rote Warnung kommen ausschließlich aus dem Sheet (Spalten „Quote kum.“). Die Kreise „diese Woche“ und „Noch …“ zählen die App-Einträge der laufenden KW.</div>
       ${s.csvUrl ? '<button class="btn btn-muted btn-sm" data-action="loadSheet">Jetzt neu laden</button>' : ''}
       ${toggle('dashboardEnabled', 'Sheet-Tab anzeigen')}
+    </div>
+
+    <div class="card"><div class="week-label">INS SHEET EINTRAGEN</div>
+      <label class="field"><span>Web-App-URL (Apps Script)</span>
+        <input type="url" value="${esc(s.writeUrl)}" placeholder="https://script.google.com/macros/s/…/exec" data-change="writeUrl"
+          autocomplete="off" autocapitalize="off" spellcheck="false" ${state.writeUrlError ? 'aria-invalid="true"' : ''}></label>
+      ${state.writeUrlError ? `<div class="banner banner-bad">${esc(state.writeUrlError)}</div>` : ''}
+      <label class="field"><span>Schlüssel (TOKEN aus dem Script)</span>
+        <input type="password" value="${esc(s.writeToken)}" data-change="writeToken" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      ${syncSettingsStatus({ store, state })}
+      <div class="dim small">Nach jeder gespeicherten Einheit trägt die App den Tag in die Wochenzeile ein (Haken und Quote)
+        und schreibt die Messwerte ins Tabellenblatt „Einheiten“. Offline gespeicherte Einheiten werden später nachgereicht.
+        Gelöschte Einheiten bleiben im Sheet stehen. URL und Schlüssel bleiben nur in diesem Browser.
+        Einrichtung: siehe README, Abschnitt „Einheiten ins Sheet eintragen“.</div>
+      ${s.writeUrl && s.writeToken ? `<button class="btn btn-muted btn-sm" data-action="syncSheet" ${state.sync.running ? 'disabled' : ''}>${state.sync.running ? 'Sende …' : 'Jetzt senden'}</button>` : ''}
     </div>
 
     <div class="card"><div class="week-label">DATEN</div>
