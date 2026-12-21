@@ -92,7 +92,7 @@ function markWeek(ss, s) {
     if (free === undefined) return 'Woche voll';
     const target = sh.getRange(r + 1, free + 1);
     const fmt = sh.getRange(r + 1, cols[0] + 1).getNumberFormat();
-    target.setNumberFormat(/d/i.test(fmt || '') ? fmt : 'ddd. dd.MM.');
+    target.setNumberFormat(/d/i.test(fmt || '') ? fmt : 'ddd dd.MM.');
     target.setValue(dateOf(s.day));
     return 'eingetragen';
   }
@@ -126,5 +126,5 @@ function logSession(ss, s) {
     v(s.hrMax), v(s.avgHr), v(s.maxHr), v(s.avgWorkHr),
   ].concat(ivCols.map(v), [v(s.recoveryDrop), s.note || '', new Date()]));
   const row = sh.getLastRow();
-  sh.getRange(row, 2, 1, 2).setNumberFormat('ddd. dd.MM.yyyy');
+  sh.getRange(row, 2, 1, 2).setNumberFormat('ddd dd.MM.yyyy');
 }
